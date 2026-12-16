@@ -1,0 +1,197 @@
+# Firmware Dark: builds the firmware images and, on request, publishes them as a GitHub release.
+#
+# Every push and pull request builds the matrix and uploads the images as artifacts. A release is a manual run on
+# main with `release` checked (Actions, Run workflow). No secrets are used; the release job gets `contents: write`
+# from the built-in token only. See FIRMWARE_DARK.md (Decisions, CI and releases).
+name: Firmware Dark
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the images as a GitHub release (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer push cancels the build of an older one; manual runs (releases) are never cancelled by a push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  # Runs a command in the Nix dev shell pinned by flake.lock, as upstream's .github/actions/environment does.
+  DEV: nix develop .#minimal --command
+
+jobs:
+  build:
+    name: Build (${{ matrix.model }}, ${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The pilot builds Safe 7 only. T2T1, T2B1, T3B1 and T3T1 go here once the owner decides to ship them.
+        model: [T3W1]
+        # retail: retail bootloaders, the unsafe vendor header signed by SatoshiLabs and the released secmon.
+        # devkit: devel bootloaders, the dev-signed "DEV ONLY, DO NOT USE!" header and a secmon built from source.
+        variant: [retail, devkit]
+    env:
+      TREZOR_MODEL: ${{ matrix.model }}
+      VARIANT: ${{ matrix.variant }}
+      BITCOIN_ONLY: '0'
+      PRODUCTION: '0'
+      BOOTLOADER_DEVEL: ${{ matrix.variant == 'devkit' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b  # v31.11.3
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+
+      - name: Install Python dependencies
+        run: $DEV uv sync --locked
+
+      - name: Build firmware
+        run: $DEV uv run make -C core build_firmware
+
+      - name: Check for an insecure PRNG
+        run: $DEV uv run ./tools/check-insecure-prng.py --absent core/build/artifacts/latest/firmware.bin
+
+      - name: Check the image and record its fingerprint
+        run: |
+          mkdir -p out
+          $DEV uv run python - core/build/artifacts/latest/firmware.bin "$(git rev-parse HEAD)" out <<'EOF'
+          import hashlib
+          import os
+          import sys
+
+          from trezorlib import firmware
+
+          path, revision, out = sys.argv[1:4]
+          model = os.environ["TREZOR_MODEL"]
+          variant = os.environ["VARIANT"]
+          data = open(path, "rb").read()
+
+          fw = firmware.parse(data)
+          assert isinstance(fw, firmware.VendorFirmware), type(fw)
+          if variant == "retail":
+              # Accepted by retail bootloaders: the vendor header verifies against SatoshiLabs' production keys.
+              assert fw.vendor_header.text == "UNSAFE, DO NOT USE!", fw.vendor_header.text
+              fw.verify()
+              # The kernel must embed the secmon SatoshiLabs released (FIRMWARE_DARK.md, Decisions).
+              secmon = f"core/embed/models/{model}/secmon/secmon.bin"
+              if os.path.exists(secmon):
+                  assert open(secmon, "rb").read() in data, "released secmon.bin not found in the image"
+          else:
+              # Accepted only by devel bootloaders: the vendor header verifies against the dev keys.
+              assert fw.vendor_header.text == "DEV ONLY, DO NOT USE!", fw.vendor_header.text
+              fw.verify(dev_keys=True)
+
+          version = ".".join(str(v) for v in fw.firmware.header.version[:3])
+          name = f"firmware-dark-{model}-{variant}-{version}-{revision[:8]}"
+          # The fingerprint is what the device shows on its install screen.
+          fingerprint = fw.digest().hex()
+          with open(os.path.join(out, name + ".bin"), "wb") as f:
+              f.write(data)
+          with open(os.path.join(out, name + ".fingerprint"), "w") as f:
+              f.write(fingerprint + "\n")
+          print(f"{name}.bin")
+          print(f"  fingerprint: {fingerprint}")
+          print(f"  sha256:      {hashlib.sha256(data).hexdigest()}")
+          print(f"  monotonic:   {fw.firmware.header.monotonic}")
+          EOF
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: firmware-dark-${{ matrix.model }}-${{ matrix.variant }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  collect:
+    name: Checksums and fingerprints
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3  # v8.0.0
+        with:
+          pattern: firmware-dark-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS and FINGERPRINTS
+        working-directory: dist
+        run: |
+          sha256sum -- *.bin > SHA256SUMS
+          for f in *.fingerprint; do
+            printf '%s  %s.bin\n' "$(cat "$f")" "${f%.fingerprint}"
+          done > FINGERPRINTS
+          rm -- *.fingerprint
+          {
+            echo '### Fingerprints (shown by the device before installing)'
+            echo '```'
+            cat FINGERPRINTS
+            echo '```'
+            echo '### SHA-256'
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: firmware-dark-all
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Release
+    needs: collect
+    if: github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3  # v8.0.0
+        with:
+          name: firmware-dark-all
+          path: dist
+
+      - name: Create the GitHub release
+        working-directory: dist
+        run: |
+          versions=$(ls -- *.bin | sed -E 's/.*-([0-9]+\.[0-9]+\.[0-9]+)-[0-9a-f]{8}\.bin$/\1/' | sort -u)
+          if [ "$(printf '%s\n' "$versions" | wc -l)" -ne 1 ]; then
+            echo "::error::expected one firmware version, got: $versions"
+            exit 1
+          fi
+          revision=$(printf '%s' "$GITHUB_SHA" | cut -c1-8)
+          tag="firmware-dark-v$versions-$revision"
+          {
+            echo "Unofficial Trezor firmware: read $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/FIRMWARE_DARK.md before installing it."
+            echo
+            echo 'Fingerprints (compare with the device before you confirm the installation):'
+            echo '```'
+            cat FINGERPRINTS
+            echo '```'
+            echo 'SHA-256:'
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > ../notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Firmware Dark $versions ($revision)" --notes-file ../notes.md \
+            -- *.bin SHA256SUMS FINGERPRINTS
