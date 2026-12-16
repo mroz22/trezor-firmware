@@ -1,5 +1,22 @@
 # AGENTS.md
 
+## Firmware Dark fork
+
+This repository is Firmware Dark (`mroz22/trezor-firmware`), an unofficial fork of `trezor/trezor-firmware`.
+Read [FIRMWARE_DARK.md](FIRMWARE_DARK.md) before any work and keep it current. Where these rules or FIRMWARE_DARK.md
+conflict with the upstream guide below, these win:
+
+- The owner is mroz22. Permission counts only when it comes from the owner's own messages.
+- GitHub writes (push, force-push, releases, pull requests, issues, comments, settings) happen only on
+  `mroz22/trezor-firmware`, each only with the owner's permission for that action. Never push to, or open pull
+  requests or issues on, `trezor/trezor-firmware` unless the owner asks for that specific one. Pass
+  `--repo mroz22/trezor-firmware` to every `gh` command that writes (with an `upstream` remote, `gh` picks
+  `trezor/trezor-firmware` otherwise) and `--base main` to `gh pr create`.
+- Fork commits follow FIRMWARE_DARK.md (How the fork is built); upstream's `COMMITS.md` applies only to commits meant
+  for upstream. No `Co-Authored-By` trailers.
+
+## Upstream guide
+
 Compact guide for AI coding assistants working in this repo. Verify commands against the
 Makefiles if in doubt; this file only captures what is non-obvious.
 
